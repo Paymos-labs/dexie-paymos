@@ -361,7 +361,7 @@ test("server sync proxy + Dexie store E2E over Node http: strips browser headers
     assert.equal(upstreamCalls.length, 3);
     for (const c of upstreamCalls) {
       assert.equal(c.hmacValid, true);
-      assert.equal(c.userAgent, "paymos-dexie/1.0.0");
+      assert.match(c.userAgent, /^paymos-dexie\/\d+\.\d+\.\d+$/);
       assert.equal(c.cookieLeaked, false);
       assert.equal(c.browserBearerLeaked, false);
       assert.equal(c.customHeaderLeaked, false);
