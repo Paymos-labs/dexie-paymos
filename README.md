@@ -17,6 +17,7 @@ Offline-capable POS terminals, PWAs, and browser dashboards built on [Dexie.js](
    - **Idempotent Offline POS Outbox (`enqueueInvoice`, `flushOutbox`, `syncInvoices`):** Persists pending invoices locally with strict `external_order_id` idempotency, fixed-decimal string amounts (zero floats), strict Hosted Checkout URL allowlist checks (`https://checkout.paymos.io/invoice/{id}` and `https://pay.paymos.io/i/{id}`), and `O(N)` redacted RFC 9457 `ProblemDetails` error handling.
    - **Browser Security Guard:** Throws `PaymosBrowserCredentialError` if `apiKey` or `apiSecret` is ever passed in browser code or if `proxyBaseUrl` targets `api.paymos.io`, `checkout.paymos.io`, `pay.paymos.io`, or `app.paymos.io` directly.
 2. **`dexie-paymos/server` (Node.js / Web Fetch Sync Proxy, Signer & Webhook Verifier):**
+   - Requires a mandatory fail-closed `authenticate(req)` callback at construction (throws `RangeError` if omitted) and defaults to read-only mode (`allowMutations: false`, returning RFC 9457 `405 mutations_disabled` until explicitly opted in with `allowMutations: true`).
    - Signs upstream `/v1/invoices` and `/v1/payment-channels` requests to `https://api.paymos.io` using canonical `Authorization: HMAC-SHA256 {api_key}:{base64_hmac}` and `X-Request-Timestamp` (`pk_live_*`/`pk_test_*` + `sk_live_*`/`sk_test_*` only).
    - Strips browser `Authorization`, `Cookie`, and `Host` headers, enforces `1 MiB` streaming body caps, disables redirects (`redirect: "manual"`), validates strict RFC 8259 JSON, and returns hardened RFC 9457 `ProblemDetails` envelopes (`X-Content-Type-Options: nosniff`, `Cache-Control: no-store`).
    - Built-in constant-time dual-secret `X-Webhook-Signature` verification (`webhookSecret` + optional `secondaryWebhookSecret`).
@@ -52,6 +53,9 @@ const syncHandler = createPaymosDexieSyncHandler({
   webhookSecret: process.env.PAYMOS_WEBHOOK_SECRET, // whsec_*
   secondaryWebhookSecret: process.env.PAYMOS_WEBHOOK_SECONDARY_SECRET, // optional rotation secret
   basePath: "/api/paymos",
+  // Opt-in for POST mutations (defaults to false -> 405 mutations_disabled):
+  allowMutations: true,
+  // Mandatory fail-closed auth hook (must return strict true; throws RangeError if omitted):
   async authenticate(req) {
     // Verify your POS cashier / merchant session before proxying
     return verifyTerminalSession(req.headers);
@@ -77,6 +81,12 @@ const syncHandler = createPaymosDexieSyncHandler({
   apiSecret: process.env.PAYMOS_PAYMENT_SECRET!,
   webhookSecret: process.env.PAYMOS_WEBHOOK_SECRET,
   basePath: "/api/paymos",
+  // Opt-in to allow POST mutations such as flushing the offline POS outbox (defaults to false):
+  allowMutations: true,
+  // Mandatory fail-closed auth hook (throws RangeError if omitted):
+  async authenticate(req) {
+    return verifyTerminalSession(req.headers);
+  },
 });
 
 http.createServer((req, res) => {

@@ -157,13 +157,42 @@ test("server signer & sync handler config: enforces sk_live_*/sk_test_* ONLY, re
     createPaymosDexieSyncHandler({
       apiKey: "rk_test_1",
       apiSecret: "sk_test_1",
+      authenticate: () => true,
     }),
   );
   assert.throws(() =>
     createPaymosDexieSyncHandler({
       apiKey: "pk_test_1",
       apiSecret: "rs_test_1",
+      authenticate: () => true,
     }),
+  );
+  // Fail-closed: omitting authenticate or passing a non-function throws RangeError immediately
+  assert.throws(
+    () =>
+      createPaymosDexieSyncHandler({
+        apiKey: TEST_PAYMENT_KEY,
+        apiSecret: TEST_PAYMENT_SECRET,
+      }),
+    RangeError,
+  );
+  assert.throws(
+    () =>
+      createPaymosDexieSyncHandler({
+        apiKey: TEST_PAYMENT_KEY,
+        apiSecret: TEST_PAYMENT_SECRET,
+        authenticate: null,
+      }),
+    RangeError,
+  );
+  assert.throws(
+    () =>
+      createPaymosDexieSyncHandler({
+        apiKey: TEST_PAYMENT_KEY,
+        apiSecret: TEST_PAYMENT_SECRET,
+        authenticate: "yes",
+      }),
+    RangeError,
   );
 });
 
@@ -308,6 +337,8 @@ test("server sync proxy + Dexie store E2E over Node http: strips browser headers
     baseUrl: upstreamUrl,
     allowLoopbackHttp: true,
     basePath: "/api/paymos",
+    allowMutations: true,
+    authenticate: () => true,
     nowSeconds: () => NOW,
     onWebhookEvent(event, meta) {
       receivedWebhooks.push({ event, meta });
@@ -519,6 +550,8 @@ test("regression [HIGH-1, HIGH-2, HIGH-3, HIGH-5, LOW-1..2]: raw target traversa
     baseUrl: "http://127.0.0.1:1",
     allowLoopbackHttp: true,
     basePath: "/api/paymos",
+    allowMutations: true,
+    authenticate: () => true,
     nowSeconds: () => NOW,
     fetch: async (url) => {
       if (url.includes("inv_stream_boom")) {
@@ -559,6 +592,7 @@ test("regression [HIGH-1, HIGH-2, HIGH-3, HIGH-5, LOW-1..2]: raw target traversa
     createPaymosDexieSyncHandler({
       apiKey: TEST_PAYMENT_KEY,
       apiSecret: TEST_PAYMENT_SECRET,
+      authenticate: () => true,
       webhookPath: "/v1/invoices",
     }),
   );
@@ -566,6 +600,7 @@ test("regression [HIGH-1, HIGH-2, HIGH-3, HIGH-5, LOW-1..2]: raw target traversa
     createPaymosDexieSyncHandler({
       apiKey: TEST_PAYMENT_KEY,
       apiSecret: TEST_PAYMENT_SECRET,
+      authenticate: () => true,
       allowMutations: "true",
     }),
   );
@@ -795,4 +830,128 @@ test("regression [HIGH-1, HIGH-2, HIGH-3, HIGH-5, LOW-1..2]: raw target traversa
   });
   assert.equal(whHeaderOverride.status, 405);
   assert.equal(whHeaderOverride.headers.Allow, "POST");
+});
+
+test("security [Class 1]: fail-closed authenticate gate and default allowMutations=false (405 mutations_disabled)", async () => {
+  let upstreamCalls = 0;
+  const mockFetch = async () => {
+    upstreamCalls += 1;
+    return new Response(JSON.stringify({ items: [], next_cursor: null }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  // 1. Default handler (allowMutations omitted -> false) allows authenticated GET, blocks POST with 405 mutations_disabled
+  const readOnlyHandler = createPaymosDexieSyncHandler({
+    apiKey: TEST_PAYMENT_KEY,
+    apiSecret: TEST_PAYMENT_SECRET,
+    webhookSecret: TEST_WEBHOOK_PRIMARY,
+    baseUrl: "http://127.0.0.1:1",
+    allowLoopbackHttp: true,
+    basePath: "/api/paymos",
+    nowSeconds: () => NOW,
+    authenticate: () => true,
+    fetch: mockFetch,
+  });
+
+  const getOk = await readOnlyHandler.handleSyncRequest({
+    method: "GET",
+    url: "/api/paymos/v1/invoices",
+    headers: {},
+  });
+  assert.equal(getOk.status, 200);
+  assert.equal(upstreamCalls, 1);
+
+  const postInvoiceBlocked = await readOnlyHandler.handleSyncRequest({
+    method: "POST",
+    url: "/api/paymos/v1/invoices",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ project_id: "prj_1", amount: "10.00", currency: "USD" }),
+  });
+  assert.equal(postInvoiceBlocked.status, 405);
+  assert.equal(postInvoiceBlocked.headers.Allow, "GET");
+  assert.equal(postInvoiceBlocked.headers["Content-Type"], "application/problem+json; charset=utf-8");
+  assert.equal(postInvoiceBlocked.headers["X-Content-Type-Options"], "nosniff");
+  assert.equal(postInvoiceBlocked.headers["Cache-Control"], "no-store");
+  assert.equal(JSON.parse(postInvoiceBlocked.body).code, "mutations_disabled");
+
+  const postCancelBlocked = await readOnlyHandler.handleSyncRequest({
+    method: "POST",
+    url: "/api/paymos/v1/invoices/inv_1/cancel",
+    headers: {},
+  });
+  assert.equal(postCancelBlocked.status, 405);
+  assert.equal(postCancelBlocked.headers.Allow, "GET");
+  assert.equal(JSON.parse(postCancelBlocked.body).code, "mutations_disabled");
+  assert.equal(upstreamCalls, 1);
+
+  // 2. Runtime fail-closed authenticate: false, truthy non-boolean, and thrown error -> 401 without upstream calls or error leaks
+  for (const authFn of [
+    () => false,
+    async () => "truthy-string",
+    async () => {
+      throw new Error("internal auth db failure sk_test_NeverLeak999");
+    },
+  ]) {
+    const deniedHandler = createPaymosDexieSyncHandler({
+      apiKey: TEST_PAYMENT_KEY,
+      apiSecret: TEST_PAYMENT_SECRET,
+      webhookSecret: TEST_WEBHOOK_PRIMARY,
+      baseUrl: "http://127.0.0.1:1",
+      allowLoopbackHttp: true,
+      basePath: "/api/paymos",
+      allowMutations: true,
+      nowSeconds: () => NOW,
+      authenticate: authFn,
+      fetch: mockFetch,
+    });
+
+    const deniedRes = await deniedHandler.handleSyncRequest({
+      method: "GET",
+      url: "/api/paymos/v1/invoices",
+      headers: {},
+    });
+    assert.equal(deniedRes.status, 401);
+    assert.equal(deniedRes.headers["Content-Type"], "application/problem+json; charset=utf-8");
+    assert.equal(deniedRes.headers["X-Content-Type-Options"], "nosniff");
+    assert.equal(deniedRes.headers["Cache-Control"], "no-store");
+    assert.equal(JSON.parse(deniedRes.body).code, "unauthorized");
+    assert.equal(deniedRes.body.includes("NeverLeak999"), false);
+    assert.equal(deniedRes.body.includes("internal auth db"), false);
+    assert.equal(upstreamCalls, 1);
+  }
+
+  // 3. Mounted webhook route still verifies X-Webhook-Signature even when browser authenticate returns false
+  const webhookWhileAuthFalse = createPaymosDexieSyncHandler({
+    apiKey: TEST_PAYMENT_KEY,
+    apiSecret: TEST_PAYMENT_SECRET,
+    webhookSecret: TEST_WEBHOOK_PRIMARY,
+    baseUrl: "http://127.0.0.1:1",
+    allowLoopbackHttp: true,
+    basePath: "/api/paymos",
+    nowSeconds: () => NOW,
+    authenticate: () => false,
+    fetch: mockFetch,
+  });
+  const whRaw = JSON.stringify({
+    event_id: "evt_auth_false_wh",
+    event_type: "invoice.paid",
+    version: 1,
+    occurred_at: NOW,
+    data: { invoice_id: "inv_1", status: "paid", is_test: true },
+  });
+  const whSig = buildPaymosWebhookSignatureHeader({
+    secret: TEST_WEBHOOK_PRIMARY,
+    timestamp: NOW,
+    rawBody: whRaw,
+  });
+  const whRes = await webhookWhileAuthFalse.handleSyncRequest({
+    method: "POST",
+    url: "/api/paymos/webhooks/paymos",
+    headers: { "Content-Type": "application/json", "X-Webhook-Signature": whSig },
+    body: whRaw,
+  });
+  assert.equal(whRes.status, 200);
+  assert.equal(upstreamCalls, 1);
 });

@@ -241,6 +241,7 @@ test("packaging: standalone TypeScript consumers compile under --strict --exactO
         '  apiSecret: "sk_test_1",',
         '  webhookSecret: "whsec_demo",',
         '  secondaryWebhookSecret: "whsec_prev",',
+        '  authenticate: () => true,',
         '});',
         'export const signed = signPaymosRequest({',
         '  apiKey: "pk_test_1",',

@@ -110,7 +110,7 @@ export interface PaymosDexieSyncHandlerOptions {
    * (for example `"/api/paymos"` maps `/api/paymos/v1/invoices` -> `/v1/invoices`).
    */
   readonly basePath?: string | undefined;
-  /** Whether `POST` mutations (create/cancel/block/unblock) are permitted (default: `true`). */
+  /** Whether `POST` mutations (create/cancel/block/unblock) are permitted (default: `false` — read-only fail-closed). */
   readonly allowMutations?: boolean | undefined;
   /**
    * Explicitly permits `/v1/sandbox/...` simulation routes when test credentials are configured.
@@ -118,11 +118,13 @@ export interface PaymosDexieSyncHandlerOptions {
    */
   readonly allowSandboxSimulation?: boolean | undefined;
   /**
-   * Optional merchant authentication/authorization hook invoked BEFORE proxying
+   * Mandatory merchant authentication/authorization hook invoked BEFORE proxying
    * `/v1/invoices` or `/v1/payment-channels` browser sync requests.
-   * Return `false` (or resolve to `false`) to fail closed with RFC 9457 `401 Unauthorized`.
+   * Return `true` (strict `=== true`) to allow; returning any other value or throwing
+   * fails closed with RFC 9457 `401 Unauthorized`.
+   * Mounted webhook deliveries authenticate strictly via `X-Webhook-Signature`.
    */
-  readonly authenticate?: ((request: SyncRequestInput) => boolean | Promise<boolean>) | undefined;
+  readonly authenticate: (request: SyncRequestInput) => boolean | Promise<boolean>;
   /** Maximum incoming request body bytes (default & cap: 1 MiB). */
   readonly maxRequestBytes?: number | undefined;
   /** Maximum upstream response body bytes (default & cap: 1 MiB). */
@@ -917,6 +919,11 @@ export function createPaymosDexieSyncHandler(
       "createPaymosDexieSyncHandler requires a Payment key (pk_live_* or pk_test_*); payout keys (rk_*) are not permitted on the Dexie sync proxy.",
     );
   }
+  if (typeof options.authenticate !== "function") {
+    throw new RangeError(
+      "createPaymosDexieSyncHandler requires an authenticate(request) callback function (fail-closed).",
+    );
+  }
 
   if (options.allowLoopbackHttp !== undefined && typeof options.allowLoopbackHttp !== "boolean") {
     throw new RangeError("allowLoopbackHttp must be a strict boolean.");
@@ -940,7 +947,7 @@ export function createPaymosDexieSyncHandler(
     throw new RangeError('webhookPath must not collide with the Paymos "/v1/..." API namespace.');
   }
 
-  const allowMutations = options.allowMutations !== false;
+  const allowMutations = options.allowMutations === true;
   const allowSandboxSimulation = options.allowSandboxSimulation === true;
 
   const maxRequestBytes = options.maxRequestBytes ?? MAX_PAYLOAD_BYTES;
@@ -1320,24 +1327,22 @@ export function createPaymosDexieSyncHandler(
       return handleWebhookRequestInternal(input);
     }
 
-    // 1. Optional merchant session / POS terminal authentication gate
-    if (authenticate) {
-      let authorized = false;
-      try {
-        authorized = (await authenticate(input)) === true;
-      } catch {
-        authorized = false;
-      }
-      if (!authorized) {
-        return toProblemOutput(
-          buildProblemDetailsHttpResponse({
-            status: 401,
-            code: "unauthorized",
-            title: "Unauthorized",
-            detail: "Authentication is required to access the Paymos Dexie sync proxy.",
-          }),
-        );
-      }
+    // 1. Mandatory fail-closed merchant session / POS terminal authentication gate
+    let authorized = false;
+    try {
+      authorized = typeof authenticate === "function" && (await authenticate(input)) === true;
+    } catch {
+      authorized = false;
+    }
+    if (!authorized) {
+      return toProblemOutput(
+        buildProblemDetailsHttpResponse({
+          status: 401,
+          code: "unauthorized",
+          title: "Unauthorized",
+          detail: "Authentication is required to access the Paymos Dexie sync proxy.",
+        }),
+      );
     }
 
     // 2. Method whitelist & header syntax / framing validation

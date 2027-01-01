@@ -1,6 +1,6 @@
 {
   "name": "dexie-paymos",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Zero-runtime-dependency TypeScript Dexie.js offline-first IndexedDB invoice queue, settlement reconciliation addon, and Node.js BFF HMAC-SHA256 sync proxy for Paymos custodial crypto payment processing.",
   "type": "module",
   "license": "MIT",
